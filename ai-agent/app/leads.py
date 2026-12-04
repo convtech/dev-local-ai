@@ -10,6 +10,7 @@ import logging
 import os
 import re
 import sqlite3
+import unicodedata
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
@@ -69,6 +70,32 @@ class Lead:
         """ชื่อที่ AI เรียกในสาย: ใช้ spoken_name (ถ้ามี — ไว้แก้การออกเสียงของ TTS) ไม่งั้น name และเติม "คุณ" นำหน้า"""
         base = self.spoken_name or self.name
         return base if base.startswith("คุณ") else f"คุณ{base}"
+
+
+# อักขระที่ชื่อลูกค้าจาก dialer มีได้ (ตัวอักษร เครื่องหมายสระ/วรรณยุกต์ เว้นวรรค จุด ขีด อะพอสโทรฟี) นอกนั้นตัดทิ้ง
+_NAME_EXTRA = frozenset(" .-'")
+# ตัวอักษรที่ใช้ฉีดคำสั่ง/แม่แบบ: เจอตัวใดตัวหนึ่ง ถือว่าค่าไม่ใช่ชื่อ ทิ้งทั้งค่า (ไม่พยายามกรองส่วนที่เหลือ)
+_NAME_REJECT = frozenset("<>{}[]$`|;\\")
+
+
+def clean_caller_name(raw: str | None) -> str:
+    """ชื่อที่ dialer ส่งมากับสาย (AI_NAME) ค่าจากภายนอกที่จะถูกพูดและใส่ในตั๋ว: คืนชื่อที่ปลอดภัย หรือ "" ถ้าใช้ไม่ได้"""
+    text = unicodedata.normalize("NFC", raw or "")
+    if any(ch in _NAME_REJECT for ch in text):
+        return ""
+    kept = []
+    for ch in text:
+        category = unicodedata.category(ch)
+        if category[0] in ("L", "M") or ch in _NAME_EXTRA or ch.isspace():
+            kept.append(ch)
+    cleaned = " ".join("".join(kept).split())
+    cleaned = cleaned[: max(1, config.CALLER_NAME_MAX_CHARS)].rstrip(" ")
+    return cleaned if any(unicodedata.category(ch)[0] == "L" for ch in cleaned) else ""
+
+
+def with_honorific(name: str) -> str:
+    """เติม "คุณ" นำหน้าถ้ายังไม่มี (เหมือน Lead.call_name)"""
+    return name if name.startswith("คุณ") else f"คุณ{name}"
 
 
 def now_iso() -> str:

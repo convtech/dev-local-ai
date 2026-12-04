@@ -6,20 +6,25 @@
 
 | ที่อยู่ | คืออะไร |
 |---|---|
-| `ai-agent/app/main.py` | ตัวรับสาย FastAGI + ลำดับการคุย (flow) |
-| `ai-agent/app/flows/fitness_first/script.json` | ข้อความที่ AI พูดทุกประโยค |
-| `ai-agent/app/flows/fitness_first/stages.json` | ตัวเลือกคำตอบและคำใบ้ช่วยฟังของแต่ละขั้น (โหลดและตรวจโดย `script_data.py`) |
-| `ai-agent/app/brain.py` | ส่งเสียงให้โมเดลฟัง/ตัดสินใจ (ผ่าน OpenRouter) |
+| `ai-agent/app/main.py` | ตัวรับสาย FastAGI + ลำดับการคุย (flow) สายออกและจุดเริ่มสายเข้า |
+| `ai-agent/app/inbound_live.py`, `audiosocket.py`, `inbound_dialog.py`, `inbound_store.py` | สายเข้า: รับ-ส่งเสียงสดผ่าน AudioSocket และลำดับการคุย |
+| `ai-agent/app/topics.py`, `membership.py`, `name_capture.py`, `emotion.py`, `stt_corrections.py`, `turn_timing.py` | หัวข้อสายเข้า, ถามชื่อ, อารมณ์จากน้ำเสียง, แก้คำที่ STT ฟังผิด, วัดเวลาต่อตา |
+| `ai-agent/app/local_ai.py`, `local_llm.py`, `local_inbound.py`, `local_rules.py` | โหมดบริการเสียง/โมเดลภาษาภายใน และตัวจับคำสำรอง |
+| `ai-agent/app/flows/fitness_first/script.json`, `stages.json` | ข้อความที่ AI พูดทุกประโยค และตัวเลือกคำตอบ/คำใบ้ช่วยฟังของแต่ละขั้น (โหลดและตรวจโดย `script_data.py`) |
+| `ai-agent/app/flows/fitness_first/topics/` | สคริปต์และ prompt แยกตามหัวข้อสายเข้า (`membership`, `lost_found`, `index.json`) |
+| `ai-agent/app/flows/fitness_first/*.json` อื่นๆ | `inbound_aliases`, `local_keywords`, `packages`, `stt_corrections` |
+| `ai-agent/app/qcrm_client.py` | **ตัวแทนที่ไม่ทำอะไร** (no-op) ของตัวเชื่อมระบบตั๋ว/CRM ภายนอก ซึ่งไม่ได้อยู่ใน repo นี้ AI ทำงานต่อได้โดยไม่ส่งตั๋วและไม่อ่านนัดจาก CRM |
+| `ai-agent/app/brain.py` | ส่งเสียงให้โมเดลฟัง/ตัดสินใจ (ผ่าน OpenRouter หรือโมเดลภายใน) |
 | `ai-agent/app/phonetic.py`, `branches.json`, `branch_report.py` | จับชื่อสาขาจากเสียง (เทียบเสียงอ่าน) และรายงานการทดสอบ |
 | `ai-agent/app/tts.py`, `verify.py`, `pronunciations.json` | สร้างเสียงพูด (Ara สำรอง edge-tts), ตรวจทานว่าเสียงอ่านตรงข้อความ, คำอ่านที่แก้เอง |
 | `ai-agent/app/booking.py` | แปลงวัน/เวลานัด และประโยคยืนยัน |
 | `ai-agent/app/leads.py` + SQLite | เก็บรายชื่อที่ต้องโทรและผลการโทร (ตัวอย่างข้อมูลปลอม: `data/leads.sample.csv`) |
-| `ai-agent/tests/` | เทสต์ 386 ตัว |
+| `ai-agent/tests/` | เทสต์ 386 ตัว (เขียนไว้สำหรับโค้ดสายออกรุ่นก่อน ปัจจุบัน 13 ตัวล้มเพราะข้อความ/flow ใน `script.json` และโค้ดสายออกเปลี่ยนไป ต้องอัปเดตไฟล์อ้างอิง `tests/fixtures/spoken_texts.json` และเทสต์ flow ที่เกี่ยวข้อง ดูหัวข้อรันเทสต์) |
 | `deploy/extensions_fitness_ai.conf` | dialplan ของ Asterisk บนตู้จริงที่ส่งสายเข้า flow (เทสต์ `test_dialplan.py` อ่านไฟล์นี้) |
 | `dev/` | ชุดทดสอบโทรบนเครื่อง: `docker-compose.yml` (Asterisk + ai-agent), `init-local.ps1`, ค่า Asterisk ใน `dev/asterisk/` (ไม่รวมไฟล์ SIP ที่สร้างเองซึ่งมีรหัสผ่าน) |
 | `.env.example` | แม่แบบการตั้งค่า (คัดลอกเป็น `.env` แล้วใส่ `OPENROUTER_API_KEY`) |
 
-ส่วนที่ **ไม่ได้อยู่ใน repo นี้**: ตัวรับสายเข้าแบบ AudioSocket (`inbound_live.py` ฯลฯ), สคริปต์ติดตั้งตู้ (`install.sh`), ตัวแปลง STT, เครื่องมือวัดเวลา และข้อมูลลูกค้าจริง
+ส่วนที่ **ไม่ได้อยู่ใน repo นี้**: ตัวเชื่อมระบบตั๋ว/CRM จริง (มีแต่ตัวแทน no-op), สคริปต์ติดตั้งตู้ (`install.sh`), เครื่องมือวัดโหลด, ตัวแปลง STT และข้อมูลลูกค้าจริง
 
 ## รันเทสต์
 
@@ -28,7 +33,7 @@ cd ai-agent
 python -m unittest discover -s tests -t .
 ```
 
-ต้องใช้ Python 3.12+ และแพ็กเกจใน `ai-agent/requirements.txt` ผลที่คาดหวัง: `Ran 386 tests ... OK (skipped=1)`
+ต้องใช้ Python 3.12+ และแพ็กเกจใน `ai-agent/requirements.txt` ผลปัจจุบัน: `Ran 386 tests` ผ่านส่วนใหญ่ แต่มี 13 เทสต์ล้ม (434 กรณีย่อยของ `test_every_spoken_text_is_unchanged` เทียบข้อความกับไฟล์อ้างอิงรุ่นเก่า + เทสต์ flow สายออกไม่กี่ตัว) เพราะ `script.json` และโค้ดสายออกเปลี่ยนไปจากรุ่นที่เขียนเทสต์ไว้ เป็นงานที่ต้องให้เจ้าของโค้ดตัดสินว่าจะอัปเดตเทสต์อย่างไร
 
 ## ทดสอบโทรบนเครื่อง (Docker + Asterisk + softphone)
 

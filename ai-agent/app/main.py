@@ -8,12 +8,15 @@ flow ของสายที่ระบบโทรออกหาลูกค
 """
 import array
 import asyncio
+import contextlib
 import io
 import logging
 import math
 import sqlite3
+import uuid
 import wave
 from datetime import datetime
+from pathlib import Path
 
 from aiohttp import web
 
@@ -21,10 +24,15 @@ import booking
 import brain
 import config
 import events
+import inbound_live
+import inbound_store
 import leads
+import outbound_queue
 import phonetic
+import qcrm_client
 import retention
 import script_data
+import topics
 import tts
 from agi import AGI, Hangup
 
@@ -64,6 +72,8 @@ CLARIFY = script_data.text("clarify")
 NOT_HEARD = script_data.text("not_heard")  # ตามด้วยคำถามเดิมเสมอ (ดู ask) — ไม่มีเสียงสัญญาณแล้ว ห้ามบอกให้รอ
 ASK_AGAIN = script_data.text("ask_again")
 PERIOD_PASSED = {p: script_data.text("period_passed", label=label) for p, label in booking.PERIODS.items()}
+LATE_EVENING = script_data.text("late_evening", limit=booking.spoken_hour(config.EVENING_END_HOUR))
+LATE_GIVE_UP = script_data.text("late_give_up")
 GIVE_UP = script_data.text("give_up")
 SYSTEM_ERROR = script_data.text("system_error")
 HOLD = script_data.text("hold")
@@ -122,27 +132,41 @@ class Declined(Exception):
 class GiveUp(Exception):
     """คุยต่อไม่ได้ (ไม่ได้ยินเสียง ตอบนอกตัวเลือก ไม่ยืนยัน) — บันทึกให้เจ้าหน้าที่โทรกลับ"""
 
-    def __init__(self, reason: str):
+    def __init__(self, reason: str, farewell: str = ""):
         super().__init__(reason)
         self.reason = reason
+        self.farewell = farewell  # ประโยคลาที่ใช้แทน GIVE_UP (ว่าง = ใช้ GIVE_UP)
 
 
 class Call:
-    def __init__(self, agi: AGI, callee: str, lead: leads.Lead | None, start: str = ""):
+    def __init__(self, agi: AGI, callee: str, lead: leads.Lead | None, start: str = "", retry_line: str = "",
+                 known_name: str = "", full_name: str = ""):
         self.agi = agi
         self.id = agi.env.get("agi_uniqueid", "?")
         self.callee = callee
         self.start = start  # "branch" = เบอร์ทดสอบ 5600: ข้ามขั้นแรกๆ เริ่มที่คำถามสาขา (dialplan ตั้ง AI_START)
         self.lead = lead
-        self.name = lead.call_name() if lead else DEFAULT_NAME
+        # ชื่อจาก dialer (ข้อมูลของแคมเปญที่โทรอยู่) มาก่อนรายชื่อในเครื่อง
+        self.name = leads.with_honorific(known_name) if known_name else (lead.call_name() if lead else DEFAULT_NAME)
+        # ตั๋วเก็บชื่อเต็มให้เจ้าหน้าที่ใช้ (ที่ AI พูดคือ self.name ซึ่งอาจเป็นแค่ชื่อต้น)
+        self.ticket_name = leads.with_honorific(full_name) if full_name else self.name
+        self.retry_line = retry_line
         self.started_at = leads.now_iso()
         self.answers: dict[str, str] = {}  # interest / branch / visit_date / period เท่าที่ลูกค้าตอบแล้ว
         self.saved = False
+        self.lines: list[str] = []  # บทสนทนาที่ขึ้นตั๋ว: "ระบบ: …" / "ลูกค้า: …"
+        self.start_task: asyncio.Task | None = None  # ตั๋วเริ่มสาย ผลสายรอให้ส่งก่อนเสมอ
         self._turn = 0
+        self.late_evening_warnings = 0  # ครั้งที่เตือนลูกค้าว่ารับนัดไม่เกิน EVENING_END_HOUR
         self.last_heard: brain.Heard | None = None  # คำตอบล่าสุดที่จับได้ (ask คืนแค่ตัวเลือก — ใช้ดู alternatives ของขั้นสาขา)
         self._prefetch: list[asyncio.Future] = []  # งานสร้างเสียงประโยคยืนยันล่วงหน้า (ดู prefetch_confirm)
 
     def publish(self, type_: str, **data) -> None:
+        text = str(data.get("text") or "").strip()
+        if text and type_ == "ai":
+            self.lines.append(f"ระบบ: {text}")
+        elif text and type_ == "caller":
+            self.lines.append(f"ลูกค้า: {text}")
         events.publish(self.id, type_, callee=self.callee, **data)
 
     def save(self, result: str, reason: str = "") -> None:
@@ -155,11 +179,35 @@ class Call:
         except (sqlite3.Error, OSError) as e:
             log.error("[%s] บันทึกผลสายลงฐานข้อมูลไม่ได้ (result=%s reason=%s): %s", self.id, result, reason, e)
         self.publish("result", result=result, reason=reason, **self.answers)
+        try:
+            outbound_queue.note_result(self.callee, result)
+        except (sqlite3.Error, OSError) as e:
+            log.error("[%s] อัปเดตคิวโทรออกไม่ได้: %s", self.id, e)
+        qcrm_client.schedule(qcrm_client.push_outbound_after(self, result))
 
     async def say(self, text: str) -> None:
-        path = await tts.synthesize(text)
         self.publish("ai", text=text)
-        await self.agi.stream_file(path)
+        await self.play(text)
+
+    async def play(self, text: str) -> None:
+        """เล่นเสียงทีละชิ้นทันทีที่มี PCM พอหนึ่งชิ้น ระหว่างที่ส่วนที่เหลือยังถูกสร้าง"""
+        pending = bytearray()
+        step = tts.SLICE_BYTES
+        async with contextlib.aclosing(tts.iter_pcm(text)) as stream:
+            async for chunk in stream:
+                pending.extend(chunk)
+                while len(pending) >= step:
+                    await self._play_slice(bytes(pending[:step]))
+                    del pending[:step]
+        if pending:
+            await self._play_slice(bytes(pending))
+
+    async def _play_slice(self, pcm: bytes) -> None:
+        path = tts.write_slice(pcm)
+        try:
+            await self.agi.stream_file(path)
+        finally:
+            Path(path + ".wav").unlink(missing_ok=True)
 
     async def say_final(self, text: str) -> None:
         """ประโยคสุดท้ายก่อนวางสาย — เล่นความเงียบต่ออีก CLOSING_TAIL_SEC วินาที
@@ -222,7 +270,10 @@ class Call:
         try:
             await asyncio.sleep(0)  # ให้ task เริ่มก่อน — classify ที่เสร็จทันทีไม่ต้องเล่นความเงียบเลย
             if ack:
-                await self.agi.stream_file(ack)
+                try:
+                    await self.play(ack)
+                except Exception as e:
+                    log.warning("[%s] สร้างเสียงคำรับ %r ไม่ได้ ข้ามไป: %s", self.id, ack, e)
             silence = tts.make_silence()
             while not task.done():
                 elapsed = loop.time() - t0
@@ -230,7 +281,7 @@ class Call:
                     raise asyncio.TimeoutError(f"AI ไม่ตอบภายใน {config.LLM_TIMEOUT_SEC:g} วินาที")
                 if not held and elapsed >= config.HOLD_AFTER_SEC:
                     held = True
-                    await self.agi.stream_file(await tts.synthesize(HOLD))
+                    await self.play(HOLD)
                 else:
                     await self.agi.stream_file(silence)
             return task.result()
@@ -240,14 +291,8 @@ class Call:
             log.info("[%s] %s: AI คิด %.1f วิ%s", self.id, stage, loop.time() - t0, " (พูดขอเวลา)" if held else "")
 
     async def _ack(self) -> str:
-        """ไฟล์เสียงคำรับ (ACK_TEXT) — สร้างไว้แล้วตอน prewarm · สร้างไม่ได้ข้ามไป ไม่ให้สายสะดุดเพราะคำรับ"""
-        if not config.ACK_TEXT:
-            return ""
-        try:
-            return await tts.synthesize(config.ACK_TEXT)
-        except Exception as e:
-            log.warning("[%s] สร้างเสียงคำรับ %r ไม่ได้ ข้ามไป: %s", self.id, config.ACK_TEXT, e)
-            return ""
+        """ข้อความคำรับ เล่นแบบสตรีมระหว่างที่ LLM คิด สร้างเสียงไม่ได้ให้ข้ามใน think"""
+        return config.ACK_TEXT or ""
 
     async def hear(self, stage: str, question: str, only: list[str] | None = None) -> brain.Heard | None:
         """ฟังลูกค้าหนึ่งรอบ → ผลจาก LLM หรือ None ถ้าไม่ได้ยินเสียงพูด"""
@@ -336,12 +381,29 @@ class Call:
         if not task.cancelled() and task.exception() is not None:
             log.warning("[%s] สร้างเสียงประโยคยืนยันล่วงหน้าไม่สำเร็จ (จะสร้างสดตอนพูด): %s", self.id, task.exception())
 
+    def said_late_evening(self) -> bool:
+        """คำตอบล่าสุดของลูกค้ามีเวลาเกินที่รับนัด (เกิน EVENING_END_HOUR) ไหม"""
+        return self.last_heard is not None and booking.mentions_late_evening(self.last_heard.transcript)
+
+    async def reject_late_evening(self) -> None:
+        """เตือนว่ารับนัดไม่เกิน EVENING_END_HOUR · ลูกค้ายังขอเกินหลังถูกเตือนครบ LATE_EVENING_RETRIES ครั้ง = จบสายให้โทรกลับ"""
+        self.late_evening_warnings += 1
+        if self.late_evening_warnings > config.LATE_EVENING_RETRIES:
+            raise GiveUp("late_evening", LATE_GIVE_UP)
+        await self.say(LATE_EVENING)
+
     async def ask_day_period(self) -> tuple[str, str, datetime]:
         """ถามวัน + ช่วงเวลา — ช่วงของวันนี้ที่ผ่านไปแล้ว (เช่น วันนี้ช่วงเช้าตอนบ่าย) แจ้งแล้วถามใหม่ได้ DAY_ATTEMPTS ครั้ง"""
         for _ in range(config.DAY_ATTEMPTS):
             day = await self.ask(brain.STAGE_DAY, Q_DAY)
+            if self.said_late_evening():
+                await self.reject_late_evening()
+                continue
             self.prefetch_confirm(self.answers["branch"], day, datetime.now(config.TZ))
             period = await self.ask(brain.STAGE_PERIOD, Q_PERIOD)
+            if self.said_late_evening():
+                await self.reject_late_evening()
+                continue
             now = datetime.now(config.TZ)
             if not booking.period_passed(day, period, now):
                 return day, period, now
@@ -349,6 +411,8 @@ class Call:
         raise GiveUp("period_passed")
 
     async def flow(self) -> None:
+        if self.retry_line:
+            await self.say(self.retry_line)
         if self.start != START_BRANCH:
             if await self.ask(brain.STAGE_INTEREST, offer_text(self.name), spoken=opening_text(self.name)) == "no":
                 raise Declined("not_interested")
@@ -359,10 +423,17 @@ class Call:
                 self.answers.pop(key, None)  # รอบใหม่ไม่ปนค่าจากรอบที่ลูกค้าไม่ยืนยัน
             branch = await self.resolve_branch(await self.ask(brain.STAGE_BRANCH, Q_BRANCH))
             self.answers["branch"] = branch
-            day, period, now = await self.ask_day_period()
-            visit = booking.visit_date(day, now.date())
-            self.answers["visit_date"], self.answers["period"] = visit.isoformat(), period
-            if await self.ask(brain.STAGE_CONFIRM, booking.confirm_text(self.name, branch, day, visit, period)) == "yes":
+            if self.said_late_evening():  # พูดเวลาเกินมาพร้อมชื่อสาขา → เตือนแล้วถามวัน/ช่วงเวลาต่อ
+                await self.reject_late_evening()
+            while True:
+                day, period, now = await self.ask_day_period()
+                visit = booking.visit_date(day, now.date())
+                self.answers["visit_date"], self.answers["period"] = visit.isoformat(), period
+                answer = await self.ask(brain.STAGE_CONFIRM, booking.confirm_text(self.name, branch, day, visit, period))
+                if not self.said_late_evening():
+                    break
+                await self.reject_late_evening()  # "ได้ แต่ขอสี่ทุ่ม" ไม่นับเป็นยืนยัน เลือกวัน/ช่วงเวลาใหม่
+            if answer == "yes":
                 self.save(leads.RESULT_CONFIRMED)
                 await self.say_final(THANKS)
                 self.publish("end", reason="confirmed")
@@ -374,6 +445,10 @@ class Call:
     async def run(self) -> None:
         self.publish("start", known_lead=self.lead is not None)
         try:
+            self.start_task = asyncio.get_running_loop().create_task(qcrm_client.push_outbound_started(self))
+        except RuntimeError:
+            log.warning("[%s] ไม่มี event loop เปิดตั๋วเริ่มสายไม่ได้", self.id)
+        try:
             await self.flow()
         except Declined as e:
             self.save(leads.RESULT_DECLINED, e.reason)
@@ -381,7 +456,7 @@ class Call:
             self.publish("end", reason=e.reason)
         except GiveUp as e:
             self.save(leads.RESULT_CALLBACK, e.reason)
-            await self.say_final(GIVE_UP)
+            await self.say_final(e.farewell or GIVE_UP)
             self.publish("end", reason=e.reason)
         except Hangup:
             # ลูกค้าวางสายก่อนจบ → เก็บเท่าที่ตอบแล้วให้เจ้าหน้าที่โทรกลับ (ถ้าบันทึกผลไปแล้วไม่ทำซ้ำ)
@@ -406,10 +481,18 @@ async def handle_booking(agi: AGI) -> None:
     except sqlite3.Error as e:
         log.error("[%s] ค้นรายชื่อลูกค้าไม่ได้ → ทักด้วย %r แทน: %s", call_id, DEFAULT_NAME, e)
         lead = None
-    if lead is None:
+    known_name = leads.clean_caller_name(await agi.get_variable("AI_NAME"))
+    full_name = leads.clean_caller_name(await agi.get_variable("AI_FULL_NAME"))
+    if lead is None and not known_name:
         log.warning("[%s] ไม่พบเบอร์นี้ในรายชื่อลูกค้า → ทักด้วย %r", call_id, DEFAULT_NAME)
     start = await agi.get_variable("AI_START")
-    await Call(agi, callee, lead, start=start if start == START_BRANCH else "").run()
+    try:
+        retry = outbound_queue.retry_line(callee)
+    except (sqlite3.Error, OSError) as e:
+        log.error("[%s] อ่านประโยคโทรซ้ำไม่ได้: %s", call_id, e)
+        retry = ""
+    await Call(agi, callee, lead, start=start if start == START_BRANCH else "", retry_line=retry,
+               known_name=known_name, full_name=full_name).run()
 
 
 async def handle_ended(agi: AGI) -> None:
@@ -417,9 +500,128 @@ async def handle_ended(agi: AGI) -> None:
     events.publish(agi.env.get("agi_uniqueid", "?"), "hangup", callee=await agi.get_variable("AI_CALLEE"))
 
 
+async def handle_inbound_uuid(agi: AGI) -> None:
+    """ตู้ Asterisk 18.26 ไม่มีฟังก์ชัน dialplan UUID() และไม่มี uuidgen
+    สร้างที่นี่แล้วให้ AudioSocket ใช้ค่าเดียวกัน"""
+    await agi.set_variable("AS_UUID", str(uuid.uuid4()))
+
+
+def _upcoming_visit(phone: str, today) -> "inbound_store.Visit | None":
+    with leads._tx() as conn:
+        inbound_store.ensure_schema(conn)
+        return inbound_store.upcoming_visit(conn, phone, today)
+
+
+def _save_visit(visit) -> None:
+    with leads._tx() as conn:
+        inbound_store.ensure_schema(conn)
+        inbound_store.save_visit(conn, visit)
+
+
+async def handle_inbound_begin(agi: AGI) -> None:
+    uuid = agi.env.get("agi_arg_1", "").strip()
+    if not uuid:
+        log.warning("inbound-begin: ไม่มี UUID ใน agi_arg_1")
+        return
+    raw_phone = agi.env.get("agi_callerid", "")
+    call = inbound_live.begin_call(uuid, raw_phone)
+    if not call.phone:
+        log.info("inbound-begin [%s]: ไม่มีเบอร์ จึงไม่ดึงนัดของสายอื่น", uuid)
+        return
+    try:
+        known = await asyncio.to_thread(leads.find_lead, call.phone)  # ฐานข้อมูลไม่รันบน event loop (ไม่งั้นเสียงสายอื่นกระตุก)
+    except (sqlite3.Error, OSError) as e:
+        log.error("inbound-begin [%s]: ค้นชื่อลูกค้าไม่ได้: %s", uuid, e)
+        known = None
+    if known is not None and known.name != inbound_live.DEFAULT_NAME:
+        call.name = known.name
+    today = datetime.now(config.TZ).date()
+    confirmed = await qcrm_client.load_confirmed(call.phone)
+    if confirmed is not None:
+        visit = inbound_store.Visit(
+            call.phone, "",
+            qcrm_client.branch_id_for_label(confirmed.get("branch_label", "")),
+            "", confirmed["visit_date"], confirmed["visit_time"], "",
+        )
+        # QCRM กรองนัดเก่าด้วยนาฬิกาของ PHP ซึ่งอาจเป็น UTC ตรวจซ้ำด้วยเวลาไทย
+        if inbound_store.is_upcoming(visit, today):
+            call.visit = visit
+            log.info(
+                "inbound-begin [%s]: นัดจาก QCRM %s %s เบอร์ %s",
+                uuid, confirmed["visit_date"], confirmed["visit_time"], call.phone or "(ว่าง)",
+            )
+            return
+    try:
+        prev = await asyncio.to_thread(_upcoming_visit, call.phone, today)
+        if prev is not None:
+            call.visit = prev
+            log.info("inbound-begin [%s]: พบนัด %s %s เบอร์ %s", uuid, prev.visit_date, prev.visit_time, call.phone or "(ว่าง)")
+        else:
+            log.info("inbound-begin [%s]: ไม่มีนัดที่ยังไม่ถึงวัน เบอร์ %s", uuid, call.phone or "(ว่าง)")
+    except (sqlite3.Error, OSError) as e:
+        log.error("inbound-begin [%s]: โหลดนัดล่าสุดไม่ได้: %s", uuid, e)
+
+
+async def handle_inbound_after(agi: AGI) -> None:
+    uuid = agi.env.get("agi_arg_1", "").strip()
+    if not uuid:
+        log.warning("inbound-after: ไม่มี UUID ใน agi_arg_1 — ไม่โอนสาย")
+        return
+    call = inbound_live.CALLS.get(uuid)
+    if call is None:
+        log.warning("inbound-after [%s]: ไม่พบสายในหน่วยความจำ", uuid)
+        return
+    inbound_live.finish_summary(call)
+    await asyncio.to_thread(inbound_live.save_handoff_ticket, call)  # ฐานข้อมูลไม่รันบน event loop
+    await asyncio.to_thread(inbound_live.save_lead, call)
+    if inbound_live.booked_this_call(call):
+        try:
+            await asyncio.to_thread(_save_visit, call.visit)
+        except (sqlite3.Error, OSError) as e:
+            log.error("inbound-after [%s]: บันทึกนัดไม่ได้: %s", uuid, e)
+    if not call.handoff:
+        return
+    target = inbound_live.transfer_target(config.INBOUND_AGENT_DIAL)
+    if target:
+        # ผู้โทรได้ยินเพลงรอระหว่างยิงตั๋ว ไม่ใช่ความเงียบ
+        await agi.set_music(True)
+    # ซ็อกเก็ตปิดโพสต์ตั๋วไปแล้วครั้งหนึ่ง ยิงซ้ำก่อนโอน เพราะ QCRM upsert ตาม call_id
+    try:
+        await inbound_live.publish_qcrm(call)
+    except Exception as e:
+        log.error("inbound-after [%s]: ส่งตั๋ว QCRM ซ้ำไม่ได้: %s", uuid, e)
+    if not target:
+        log.warning("ยังไม่ตั้ง INBOUND_AGENT_DIAL")
+        return
+    await agi.set_music(False)
+    log.info("inbound-after [%s]: โอนสายไป %s", uuid, target)
+    await agi.exec_app("Dial", inbound_live.transfer_dial_args(target, config.INBOUND_AGENT_DIAL_OPTS))
+    status = await agi.get_variable("DIALSTATUS")
+    log.info("inbound-after [%s]: ผลโอนสาย DIALSTATUS=%s", uuid, status or "(ว่าง)")
+    if status == "ANSWER":
+        return
+    await _say_on_channel(agi, script_data.text("inbound_agent_busy"))
+
+
+async def _say_on_channel(agi: AGI, text: str) -> None:
+    """พูดบนช่องผู้โทรผ่าน AGI (หลังขา AudioSocket ปิดแล้ว) แล้วเว้นท้ายกันคำสุดท้ายขาด"""
+    try:
+        path = await tts.synthesize(text)
+    except Exception as e:
+        log.error("สร้างเสียง %r ไม่ได้: %s", text, e)
+        return
+    await agi.stream_file(path)
+    silence = tts.make_silence()
+    for _ in range(math.ceil(config.CLOSING_TAIL_SEC / tts.SILENCE_SEC)):
+        await agi.stream_file(silence)
+
+
 HANDLERS = {
     "booking": handle_booking,
     "ended": handle_ended,
+    "inbound-uuid": handle_inbound_uuid,
+    "inbound-begin": handle_inbound_begin,
+    "inbound-after": handle_inbound_after,
 }
 
 
@@ -446,7 +648,10 @@ async def prewarm() -> None:
     """สร้างไฟล์เสียงประโยคตายตัวไว้ก่อน ผู้โทรจะได้ไม่ต้องรอ TTS (ประโยคที่มีชื่อลูกค้า/สาขา/วันที่ สร้างสดแล้ว cache)"""
     questions = [Q_FOCUS, Q_BRANCH, Q_DAY, Q_PERIOD]
     phrases = [THANKS, BYE_DECLINED, NOT_HEARD, ASK_AGAIN, GIVE_UP, SYSTEM_ERROR, HOLD, BRANCH_REASK, *([config.ACK_TEXT] if config.ACK_TEXT else []),
-               *PERIOD_PASSED.values(), *questions, *(f"{p} {q}" for p in (CLARIFY, NOT_HEARD) for q in questions)]
+               script_data.text("inbound_handoff"), script_data.text("inbound_agent_busy"),
+               topics.say("ask_slot"), topics.say("ask_visit_time"), topics.say("ask_visit_date"), topics.say("recall_end"),
+               topics.say("ask_name"), topics.say("ask_name_retry"),
+               *PERIOD_PASSED.values(), LATE_EVENING, LATE_GIVE_UP, *questions, *(f"{p} {q}" for p in (CLARIFY, NOT_HEARD) for q in questions)]
     for p in phrases:
         # ประโยคตายตัวได้ยินทุกสาย → พยายามให้เป็นเสียงหลักล้วนก่อน ค่อยยอมให้มีเสียงสำรองปน
         for attempt in range(6):
@@ -470,25 +675,36 @@ async def main() -> None:
     tts.make_beep()
     tts.make_silence()
     lead_count = len(leads.list_leads())  # เปิด/สร้างฐานข้อมูลตอนเริ่ม — เขียนไม่ได้ให้ล้มทันที ดีกว่าโทรไปแล้วผลหาย
-    if not config.OPENROUTER_API_KEY:
+    if config.BRAIN_MODE == "local":
+        if not config.LOCAL_AI_URL:
+            log.error("BRAIN_MODE=local แต่ยังไม่ได้ตั้ง LOCAL_AI_URL — ถอดเสียงไม่ได้ทั้งสายเข้าและสายออก")
+        log.warning("BRAIN_MODE=local: สายเข้า/สายออกใช้บริการเสียงภายใน %s ล้วน (จับคำแทนโมเดลภาษา ไม่เรียก OpenRouter)", config.LOCAL_AI_URL)
+    elif not config.OPENROUTER_API_KEY:
         log.error("ยังไม่ได้ตั้ง OPENROUTER_API_KEY — AI จะตอบไม่ได้ (ทุกสายจะถูกบันทึกเป็นรอโทรกลับ)")
     if not config.AGENT_NAME:
         log.warning("ยังไม่ได้ตั้ง AGENT_NAME — AI จะไม่พูดชื่อตัวเองตอนแนะนำตัว")
 
     agi_server = await asyncio.start_server(on_agi, config.AGI_HOST, config.AGI_PORT)
+    audio_server = await asyncio.start_server(
+        inbound_live.on_audiosocket, config.AUDIOSOCKET_HOST, config.AUDIOSOCKET_PORT,
+    )
     runner = web.AppRunner(events.make_app())
     await runner.setup()
     await web.TCPSite(runner, "0.0.0.0", config.HTTP_PORT).start()
-    log.info("FastAGI :%d  HTTP :%d  model=%s  tts=%s  สาขา %d แห่ง  ลูกค้าในรายชื่อ %d คน",
-             config.AGI_PORT, config.HTTP_PORT, config.LLM_MODEL, events.tts_name(), len(config.BRANCHES), lead_count)
+    log.info(
+        "FastAGI :%d  AudioSocket %s:%d  HTTP :%d  model=%s  tts=%s  สาขา %d แห่ง  ลูกค้าในรายชื่อ %d คน",
+        config.AGI_PORT, config.AUDIOSOCKET_HOST, config.AUDIOSOCKET_PORT,
+        config.HTTP_PORT, config.LLM_MODEL, events.tts_name(), len(config.BRANCHES), lead_count,
+    )
 
+    log.info("backends: stt=%(stt)s llm=%(llm)s tts=%(tts)s", config.backend_names())  # inbound-llm patch
     background = [asyncio.create_task(prewarm())]  # เก็บ reference ไว้ ไม่ให้ task ถูกเก็บกวาดกลางทาง
     if config.RETENTION_DAYS > 0:
         background.append(asyncio.create_task(retention.cleanup_loop()))
     else:
         log.warning("RETENTION_DAYS=0 — ไม่ลบเสียงลูกค้าที่อัดไว้และ cache เสียง AI อัตโนมัติ (ข้อมูลส่วนบุคคลจะสะสมเรื่อยๆ)")
-    async with agi_server:
-        await agi_server.serve_forever()
+    async with agi_server, audio_server:
+        await asyncio.gather(agi_server.serve_forever(), audio_server.serve_forever())
 
 
 if __name__ == "__main__":

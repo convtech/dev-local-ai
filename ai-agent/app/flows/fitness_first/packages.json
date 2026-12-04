@@ -1,0 +1,16 @@
+{
+  "platinum_siam_paragon": {
+    "spoken_name": "สยามพารากอน",
+    "tier_spoken": "แพลทินัม",
+    "packages": [
+      {"id": "passport", "spoken": "แพ็กเกจพาสปอร์ตแพลทินัม ราคาเริ่มต้นสองพันห้าร้อยบาทต่อเดือน"}
+    ]
+  },
+  "club_icon": {
+    "spoken_name": "คลับไอคอน",
+    "tier_spoken": "คลับคลาส",
+    "packages": [
+      {"id": "club_class", "spoken": "แพ็กเกจคลับคลาส ราคาเริ่มต้นสามพันหนึ่งร้อยบาทต่อเดือน"}
+    ]
+  }
+}

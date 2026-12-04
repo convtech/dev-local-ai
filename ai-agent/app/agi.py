@@ -90,6 +90,10 @@ class AGI:
         result, _, _ = await self.command(f"EXEC {app} {args}".strip())
         return result
 
+    async def set_music(self, on: bool) -> None:
+        """เพลงรอสาย (musiconhold class default) เล่นต่อระหว่างที่ AGI ทำงานอื่น"""
+        await self.command(f"SET MUSIC {'on' if on else 'off'}")
+
     async def set_variable(self, name: str, value: str) -> None:
         await self.command(f"SET VARIABLE {name} {self.quote(value)}")
 
