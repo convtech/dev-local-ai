@@ -1,0 +1,73 @@
+order,branch_id,say
+1,central_northville,เซ็นทรัล นอร์ธวิลล์
+2,central_northville,นอร์ทวิลล์
+3,centralplaza_pinklao,เซ็นทรัล พลาซา ปิ่นเกล้า
+4,centralplaza_pinklao,ปิ่นเกล้า
+5,landmark_plaza,แลนด์มาร์ค พลาซ่า
+6,landmark_plaza,พลาซา
+7,centralplaza_bangna,เซ็นทรัล บางนา
+8,centralplaza_bangna,เซ็นทรัลบางนา
+9,centralplaza_rama3,เซ็นทรัล พระราม สาม
+10,centralplaza_rama3,พระราม 3
+11,future_park_rangsit,ฟิวเจอร์พาร์ค รังสิต
+12,future_park_rangsit,รังสิต
+13,the_promenade,เดอะ พรอมานาด
+14,the_promenade,พรอมานาด
+15,mall_bangkhae,เดอะมอลล์ บางแค
+16,mall_bangkhae,บางแค
+17,platinum_q_house_lumpini,คิวเฮ้าส์ ลุมพินี ทาวเวอร์
+18,platinum_q_house_lumpini,ลุมพินี
+19,seacon_square,ซีคอนสแควร์
+20,seacon_square,ซีคอน
+21,homepro_petchkasem,โฮมโปร เพชรเกษม
+22,homepro_petchkasem,โฮมโปร
+23,club_39,สุขุมวิท สามสิบเก้า
+24,club_39,คลับ 39
+25,centralplaza_chaengwattana,เซ็นทรัล แจ้งวัฒนะ
+26,centralplaza_chaengwattana,แจ้งวัฒนะ
+27,mall_bangkapi,เดอะมอลล์ บางกะปิ
+28,mall_bangkapi,บางกะปิ
+29,mall_thapra,เดอะมอลล์ ท่าพระ
+30,mall_thapra,ท่าพระ
+31,mall_korat,เดอะมอลล์ โคราช
+32,mall_korat,โคราช
+33,mega_bangna,เมกา บางนา
+34,mega_bangna,เมกาบางนา
+35,terminal_21,เทอร์มินอล ทเวนตี้วัน
+36,terminal_21,เทอร์มินอล 21
+37,centralplaza_grand_rama9,เซ็นทรัล พระราม เก้า
+38,centralplaza_grand_rama9,พระราม 9
+39,mall_ngamwongwan,เดอะมอลล์ งามวงศ์วาน
+40,mall_ngamwongwan,งามวงศ์วาน
+41,centralplaza_chonburi,ชลบุรี
+42,centralplaza_chonburi,เซ็นทรัล ชลบุรี
+43,centralplaza_khonkaen,ขอนแก่น
+44,centralplaza_khonkaen,เซ็นทรัล ขอนแก่น
+45,platinum_siam_paragon,สยามพารากอน
+46,platinum_siam_paragon,พารากอน
+47,platinum_sathorn_square,สาทร สแควร์
+48,platinum_sathorn_square,สาทรสแควร์
+49,centralplaza_udonthani,อุดร
+50,centralplaza_udonthani,อุดรธานี
+51,sathorn_square_hq,สาทร สแควร์ สำนักงานใหญ่
+52,sathorn_square_hq,เอชคิว
+53,crystal_sb_ratchapruek,เดอะ คริสตัล ราชพฤกษ์
+54,crystal_sb_ratchapruek,ราชพฤกษ์
+55,crystal_ramindra,เดอะ คริสตัล รามอินทรา
+56,crystal_ramindra,รามอินทรา
+57,platinum_aia_capital_center,เอไอเอ แคปปิตอล
+58,platinum_aia_capital_center,เอไอเอ แคปปิตอล เซ็นเตอร์
+59,centralplaza_rama2,เซ็นทรัล พระราม สอง
+60,centralplaza_rama2,พระราม 2
+61,central_world,เซ็นทรัลเวิลด์
+62,central_world,เซ็นทรัล เวิลด์
+63,club_icon,ไอคอนสยาม
+64,club_icon,ไอคอน สยาม
+65,platinum_pearl_bangkok,เพิร์ล แบงค็อก
+66,platinum_pearl_bangkok,เพิร์ล แบงคอก
+67,platinum_t_one_building,ที-วัน
+68,platinum_t_one_building,ทีวัน
+69,samyan,สามย่าน
+70,samyan,สามย่านมิตรทาวน์
+71,central_rayong,เซ็นทรัล ระยอง
+72,central_rayong,ระยอง

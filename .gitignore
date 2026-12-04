@@ -1,0 +1,16 @@
+# ความลับ (API key ฯลฯ) — ห้ามขึ้น git ใช้ .env.example เป็นแม่แบบแทน
+.env
+# ไฟล์ SIP ที่ init-local.ps1 สร้างขึ้นเอง (มีรหัสผ่าน) — dev/ คือโฟลเดอร์ชุด Docker สำหรับพัฒนา
+dev/asterisk/sip_local_*.conf
+# รายชื่อลูกค้าจริง (ข้อมูลส่วนตัว) — มีแค่ leads.sample.csv ที่เป็นข้อมูลปลอมให้ commit
+data/*.csv
+!data/leads.sample.csv
+# สำเนา flow รุ่นก่อน
+.backup/
+# พื้นที่ทำงาน/แผนงานของ AI agent (ไม่ใช่โค้ดโปรแกรม)
+.agent-work/
+# ผลลัพธ์จากการ build/pack ชุดติดตั้ง — สร้างใหม่ได้
+dist/
+# ไฟล์ cache ของ Python
+__pycache__/
+*.pyc

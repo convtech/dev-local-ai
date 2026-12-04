@@ -1,0 +1,55 @@
+# FitnessFirst AI IVR (dev stack): Asterisk 11 + ai-agent (FastAGI)
+# AI โทรออกหาผู้ลงทะเบียนสิทธิ์เล่นฟรี → ถามสาขา/วัน/เวลา → ทวนให้ยืนยัน → บันทึกนัดหมาย
+# พอร์ตแยกจาก C:\test-hospital และ C:\asterisk-softphone (SIP 5064 / RTP 14000-14100 / monitor 8096) จึงรันพร้อมกันได้
+name: fitnessfirst
+
+services:
+  asterisk:
+    # image เดียวกับ test-hospital (Asterisk 11.25.3 + chan_sip)
+    # ถ้ายังไม่มี image: cd C:\asterisk-softphone && docker compose build asterisk
+    image: asterisk11-dtls12:local
+    container_name: fitness-asterisk
+    restart: unless-stopped
+    depends_on:
+      - ai-agent
+    networks:
+      - fitness
+    ports:
+      - "5064:5060/udp"               # SIP (MicroSIP / Zoiper)
+      - "5064:5060/tcp"
+      - "14000-14100:14000-14100/udp" # RTP
+    volumes:
+      - ./asterisk/sip.conf:/etc/asterisk/sip.conf:ro
+      - ./asterisk/sip_local_nat.conf:/etc/asterisk/sip_local_nat.conf:ro        # สร้างโดย dev/init-local.ps1
+      - ./asterisk/sip_local_peers.conf:/etc/asterisk/sip_local_peers.conf:ro    # สร้างโดย dev/init-local.ps1
+      - ./asterisk/extensions.conf:/etc/asterisk/extensions.conf:ro
+      - ./asterisk/rtp.conf:/etc/asterisk/rtp.conf:ro
+      - ./asterisk/modules.conf:/etc/asterisk/modules.conf:ro
+      - ./asterisk/logger.conf:/etc/asterisk/logger.conf:ro
+      - ai-audio:/var/lib/asterisk/sounds/ai
+      - ast-logs:/var/log/asterisk
+
+  # AI: FastAGI :4573 (Asterisk เรียกภายใน network) + HTTP/SSE :8095 (/events, /health เปิดเฉพาะ localhost เครื่องนี้)
+  ai-agent:
+    build: ../ai-agent
+    image: fitness-ai-agent:local
+    container_name: fitness-ai-agent
+    restart: unless-stopped
+    env_file: ../.env
+    networks:
+      - fitness
+    ports:
+      - "127.0.0.1:8096:8095"
+    volumes:
+      - ai-audio:/var/lib/asterisk/sounds/ai
+      - ai-data:/data                  # ฐานข้อมูลลูกค้า/ผลการโทร (fitness.db) — ไม่แชร์ให้ Asterisk
+      - ../data:/import:ro              # ไฟล์รายชื่อลูกค้า (CSV) สำหรับ leads_cli.py import
+
+volumes:
+  ai-audio:   # ไฟล์เสียง TTS + เสียงที่อัดจากผู้โทร (Asterisk กับ ai-agent ใช้ path เดียวกัน)
+  ai-data:    # fitness.db — ชื่อ/เบอร์ลูกค้าและผลการโทร (ข้อมูลส่วนตัว)
+  ast-logs:   # log ของ Asterisk
+
+networks:
+  fitness:
+    driver: bridge
