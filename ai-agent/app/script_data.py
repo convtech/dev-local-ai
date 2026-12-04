@@ -36,9 +36,22 @@ TEXT_KEYS: dict[str, frozenset[str]] = {
     "clarify_branch": frozenset({"choices"}),
     "branch_reask": _NONE,
     "confirm": frozenset({"name", "date", "period", "branch"}),
+    "confirm_evening": frozenset({"name", "date", "period", "branch", "limit"}),
+    "late_evening": frozenset({"limit"}),
+    "late_give_up": _NONE,
     "classify_prompt": frozenset({"brand", "question", "choices", "unclear", "declined", "extra"}),
     "declined_never": _NONE,
     "declined_default": _NONE,
+    "inbound_unknown_price": _NONE,
+    "inbound_need_slot": _NONE,
+    "inbound_handoff": _NONE,
+    "inbound_recall": frozenset({"date", "time", "branch", "detail"}),
+    "inbound_no_visit": _NONE,
+    "inbound_greeting": _NONE,
+    "inbound_ask_slot": _NONE,
+    "outbound_no_answer": _NONE,
+    "outbound_callback": _NONE,
+    "inbound_agent_busy": _NONE,
 }
 
 STAGE_IDS = ("interest", "focus", "branch", "day", "period", "confirm")

@@ -1,6 +1,7 @@
 """แปลงข้อความเป็นไฟล์ wav 8kHz ที่ Asterisk 11 เล่นได้ (มี cache ตามข้อความ)
 เสียงหลัก: Ara (x-ai/grok-voice-tts-1.0 ผ่าน OpenRouter) — ถ้าล้มใช้ edge-tts Premwadee แทน สายจะได้ไม่เงียบ"""
 import asyncio
+import contextlib
 import hashlib
 import io
 import logging
@@ -8,6 +9,7 @@ import math
 import os
 import re
 import struct
+import uuid
 import wave
 from pathlib import Path
 
@@ -15,6 +17,7 @@ import aiohttp
 import edge_tts
 
 import config
+import local_ai
 import verify
 
 log = logging.getLogger("tts")
@@ -110,6 +113,19 @@ async def _ara_tts(text: str) -> bytes:
     raise RuntimeError(f"Ara TTS ล้มเหลว: {last}")
 
 
+async def _local_tts(text: str) -> bytes:
+    """เสียงจากบริการภายใน (wav ความถี่ตามเครื่อง) → PCM 8 kHz — header ของ wav บอก rate เอง ffmpeg อ่านเองได้"""
+    return await _ffmpeg_to_pcm8k(await local_ai.speech(text), [])
+
+
+def _local_on() -> bool:
+    return config.TTS_PROVIDER == "local" and bool(config.LOCAL_AI_URL)
+
+
+def _local_fallback_edge() -> bool:
+    return config.LOCAL_TTS_FALLBACK == "edge"
+
+
 async def _cached(key: str, text: str, make) -> str:
     path = config.TTS_DIR / f"{key}.wav"
     lock = _locks.setdefault(key, asyncio.Lock())
@@ -147,6 +163,234 @@ def segments(text: str) -> list[str]:
     return [p for p in parts if p] or [text]
 
 
+SLICE_BYTES = 6400  # 0.4 วินาทีที่ 8 kHz 16-bit — สายออกสั่ง STREAM FILE ทีละชิ้นระหว่างที่เสียงที่เหลือยังถูกสร้าง
+
+
+def _edge_key(text: str) -> str:
+    return hashlib.sha1(f"edge||{config.EDGE_TTS_VOICE}|{text}".encode()).hexdigest()[:20]
+
+
+def _cached_pcm(text: str) -> bytes | None:
+    """ไฟล์ที่ synthesize เคยเขียนไว้ ใช้ซ้ำได้โดยไม่ยิง TTS"""
+    keys = []
+    if _local_on():
+        keys.append(_local_key(text))
+    if config.TTS_PROVIDER == "ara" and config.OPENROUTER_API_KEY:
+        keys.append(_ara_key(text))
+    if _edge_cache_allowed():
+        keys.append(_edge_key(text))
+    for key in keys:
+        path = config.TTS_DIR / f"{key}.wav"
+        if path.exists():
+            os.utime(path)
+            return _read_pcm(str(path.with_suffix("")))
+    return None
+
+
+def _edge_cache_allowed() -> bool:
+    """เสียง edge ที่เคยแคชไว้ ใช้เล่นได้เมื่อ edge เป็นเสียงที่ยอมรับตามที่ตั้งไว้ · โหมด local ที่ปิดเสียงสำรอง (ค่าเริ่มต้น)
+    ต้องไม่เล่นเสียง edge จากแคชเก่าแทนเสียงของบริการภายใน ไม่งั้นเสียงจะเปลี่ยนไปมาตามว่าประโยคไหนเคยถูกแคชเป็น edge"""
+    return _local_fallback_edge() if _local_on() else True
+
+
+class _VoiceUse:
+    def __init__(self) -> None:
+        self.edge = not (_local_on() or (config.TTS_PROVIDER == "ara" and config.OPENROUTER_API_KEY))
+
+
+def _closing(chunks):
+    """async for ไม่ปิด generator ข้างในเมื่อออกกลางคัน ต้องปิดเองให้ session/ffmpeg ถูกเก็บทันที"""
+    return contextlib.aclosing(chunks) if hasattr(chunks, "aclose") else contextlib.nullcontext(chunks)
+
+
+async def _ffmpeg_stdin(chunks, input_args: list[str]):
+    proc = await asyncio.create_subprocess_exec(
+        "ffmpeg", "-hide_banner", "-loglevel", "error", *input_args, "-i", "pipe:0",
+        "-f", "s16le", "-ar", "8000", "-ac", "1", "pipe:1",
+        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+    )
+    assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+
+    async def feed() -> None:
+        try:
+            async with _closing(chunks) as source:
+                async for chunk in source:
+                    if chunk:
+                        proc.stdin.write(chunk)
+                        await proc.stdin.drain()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        finally:
+            proc.stdin.close()
+
+    feeder = asyncio.create_task(feed())
+    finished = False
+    try:
+        while True:
+            data = await proc.stdout.read(3200)
+            if not data:
+                break
+            yield data
+        finished = True
+    finally:
+        if finished:
+            await feeder
+        else:
+            # ผู้ฟังหยุดกลางคัน (พูดแทรก/วางสาย) ต้องเก็บ task และ ffmpeg เอง ไม่งั้นค้างจน GC ทิ้ง
+            feeder.cancel()
+            await asyncio.gather(feeder, return_exceptions=True)
+            if proc.returncode is None:
+                with contextlib.suppress(ProcessLookupError):
+                    proc.kill()
+        err = await proc.stderr.read()
+        code = await proc.wait()
+        if finished and code != 0:
+            raise RuntimeError(f"ffmpeg failed: {err.decode(errors='replace')[:200]}")
+
+
+async def _ara_live(text: str):
+    body = {"model": config.ARA_TTS_MODEL, "input": text, "voice": config.ARA_TTS_VOICE, "response_format": "pcm"}
+    headers = {"Authorization": f"Bearer {config.OPENROUTER_API_KEY}", "X-Title": config.APP_TITLE}
+    timeout = aiohttp.ClientTimeout(total=config.ARA_TTS_TIMEOUT_SEC)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        async with session.post(OPENROUTER_SPEECH_URL, json=body, headers=headers) as response:
+            if response.status != 200:
+                data = await response.read()
+                raise RuntimeError(f"HTTP {response.status}: {data[:200].decode(errors='replace')}")
+            match = re.search(r"rate=(\d+)", response.headers.get("Content-Type", ""))
+            rate = match.group(1) if match else "24000"
+            pcm_args = ["-f", "s16le", "-ar", rate, "-ac", "1"]
+            async with _closing(_ffmpeg_stdin(response.content.iter_chunked(8192), pcm_args)) as stream:
+                async for pcm in stream:
+                    yield pcm
+
+
+async def _edge_live(text: str):
+    async def mp3():
+        async with _closing(edge_tts.Communicate(text, config.EDGE_TTS_VOICE).stream()) as stream:
+            async for chunk in stream:
+                if chunk["type"] == "audio":
+                    yield chunk["data"]
+
+    async with _closing(_ffmpeg_stdin(mp3(), ["-f", "mp3"])) as stream:
+        async for pcm in stream:
+            yield pcm
+
+
+async def _live_pcm(text: str, clean: bool = False, how: _VoiceUse | None = None):
+    """ส่ง PCM 8 kHz ทีละก้อนจากผู้ให้เสียง ก้อนแรกออกก่อนที่ทั้งประโยคจะเสร็จ"""
+    if how is None:
+        how = _VoiceUse()
+    if _local_on():
+        try:
+            pcm = await _local_tts(text)
+            if not pcm:
+                raise RuntimeError("ไม่ได้รับเสียง")
+            yield pcm
+            return
+        except Exception as e:
+            if clean or not _local_fallback_edge():
+                raise
+            how.edge = True
+            log.warning("%s → ใช้ %s แทน: %s", e, config.EDGE_TTS_VOICE, text)
+    elif config.TTS_PROVIDER == "ara" and config.OPENROUTER_API_KEY:
+        got = False
+        try:
+            async with _closing(_ara_live(text)) as stream:
+                async for chunk in stream:
+                    got = True
+                    yield chunk
+            if got:
+                return
+            raise RuntimeError("ไม่ได้รับเสียง")
+        except Exception as e:
+            if clean or got:
+                raise
+            how.edge = True
+            log.warning("%s → ใช้ %s แทน: %s", e, config.EDGE_TTS_VOICE, text)
+    how.edge = True
+    got = False
+    try:
+        async with _closing(_edge_live(text)) as stream:
+            async for chunk in stream:
+                got = True
+                yield chunk
+        if not got:
+            raise RuntimeError("ไม่ได้รับเสียง")
+    except Exception:
+        if got:
+            raise
+        pcm = await _edge_tts(text, allow_fallback=not clean)
+        if pcm:
+            yield pcm
+
+
+async def _pcm_chunks(text: str, clean: bool = False):
+    key = _primary_key(text)
+    lock = _locks.setdefault(key, asyncio.Lock())
+    async with lock:
+        cached = _cached_pcm(text)
+        if cached:
+            yield cached
+            return
+        how = _VoiceUse()
+        collected = bytearray()
+        async with _closing(_live_pcm(text, clean, how)) as stream:
+            async for chunk in stream:
+                if not chunk:
+                    continue
+                collected.extend(chunk)
+                yield chunk
+        if len(collected) < 320:
+            raise RuntimeError("ไม่ได้รับเสียง")
+        cache_key = _edge_key(text) if how.edge else _primary_key(text)
+        _write_wav(config.TTS_DIR / f"{cache_key}.wav", bytes(collected))
+
+
+async def iter_pcm(text: str, clean: bool = False):
+    """ส่ง PCM 8 kHz ของข้อความที่พูดได้ ท่อนแรกเริ่มออกก่อนท่อนถัดไปจะเสร็จ และทุกท่อนเริ่มสร้างพร้อมกัน"""
+    parts = segments(speakable(text))
+    gap = b"\x00\x00" * int(8 * config.SPLIT_GAP_MS) if len(parts) > 1 else b""
+    queues: list[asyncio.Queue] = [asyncio.Queue() for _ in parts]
+
+    async def feed(part: str, queue: asyncio.Queue) -> None:
+        try:
+            async with _closing(_pcm_chunks(part, clean)) as stream:
+                async for chunk in stream:
+                    if chunk:
+                        await queue.put(chunk)
+        except Exception as exc:
+            await queue.put(exc)
+        finally:
+            await queue.put(None)
+
+    tasks = [asyncio.create_task(feed(part, queue)) for part, queue in zip(parts, queues)]
+    try:
+        await asyncio.sleep(0)
+        for index, queue in enumerate(queues):
+            while True:
+                item = await queue.get()
+                if item is None:
+                    break
+                if isinstance(item, Exception):
+                    raise item
+                yield item
+            if gap and index < len(queues) - 1:
+                yield gap
+    finally:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+def write_slice(pcm: bytes) -> str:
+    """ไฟล์ wav สั้นสำหรับ STREAM FILE ระหว่างที่เสียงที่เหลือยังมาไม่ครบ"""
+    path = config.TTS_DIR / f"live-{uuid.uuid4().hex[:12]}.wav"
+    _write_wav(path, pcm)
+    return str(path.with_suffix(""))
+
+
 async def synthesize(text: str, clean: bool = False) -> str:
     """คืน path (ไม่มีนามสกุล) สำหรับ STREAM FILE
     clean=True: ห้ามใช้เสียงสำรองปน (raise MixedVoice) — ใช้ตอน prewarm ประโยคตายตัว
@@ -158,6 +402,20 @@ async def synthesize(text: str, clean: bool = False) -> str:
         return await _synthesize_one(parts[0], clean)
     paths = await asyncio.gather(*(_synthesize_one(p, clean) for p in parts))
     return await join(paths, [config.SPLIT_GAP_MS] * (len(paths) - 1))
+
+
+def _local_key(text: str) -> str:
+    voice = config.LOCAL_TTS_VOICE
+    return hashlib.sha1(f"local|{voice}|{text}".encode()).hexdigest()[:20]
+
+
+def _primary_key(text: str) -> str:
+    """key ของเสียงหลักที่ตั้งไว้ (ใช้ตั้งชื่อไฟล์ cache) — ไม่มีเสียงหลักใช้ key ของ edge"""
+    if _local_on():
+        return _local_key(text)
+    if config.TTS_PROVIDER == "ara" and config.OPENROUTER_API_KEY:
+        return _ara_key(text)
+    return _edge_key(text)
 
 
 def _ara_key(text: str) -> str:
@@ -232,7 +490,14 @@ def drop_orphan_markers() -> int:
 
 
 async def _synthesize_one(text: str, clean: bool) -> str:
-    if config.TTS_PROVIDER == "ara" and config.OPENROUTER_API_KEY:
+    if _local_on():
+        try:
+            return await _cached(_local_key(text), text, lambda: _local_tts(text))
+        except Exception as e:
+            if clean or not _local_fallback_edge():
+                raise  # prewarm: ลองใหม่รอบหน้า ไม่เก็บเสียง edge ไว้แทนเสียงหลักของประโยคตายตัว
+            log.warning("%s → ใช้ %s แทน: %s", e, config.EDGE_TTS_VOICE, text)
+    elif config.TTS_PROVIDER == "ara" and config.OPENROUTER_API_KEY:
         key = _ara_key(text)
         try:
             return await _cached(key, text, lambda: _ara_tts(text))

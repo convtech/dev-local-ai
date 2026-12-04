@@ -11,6 +11,7 @@ from difflib import SequenceMatcher
 import booking
 import brain
 import config
+import local_ai
 
 _PROMPT = ("ถอดเสียงพูดนี้เป็นตัวอักษรไทยล้วนตามเสียงที่ได้ยินจริงทุกพยางค์ ห้ามใช้ตัวอักษรอังกฤษและเลขอารบิก — คำภาษาอังกฤษ ชื่อเฉพาะ และตัวเลข ให้เขียนเป็นตัวไทย "
            "ตามเสียงที่ออกจริง (เช่น ได้ยิน เดอะมอลล์ ให้เขียน เดอะมอลล์ ไม่ใช่ The Mall) "
@@ -60,6 +61,8 @@ def problem(expected: str, heard: str) -> tuple[int, str]:
 
 
 async def transcribe(wav: bytes) -> str:
+    if config.VERIFY_STT == "local" and config.LOCAL_AI_URL:
+        return await local_ai.transcribe(wav)
     body = {
         "models": brain._models(config.LLM_MODEL, config.LLM_FALLBACK_MODEL),
         "temperature": 0,

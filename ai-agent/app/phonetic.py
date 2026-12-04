@@ -180,6 +180,125 @@ def unverified_group_alternatives(plain: str, answer: str, groups: list[dict], b
     return []
 
 
+def _compact(text: str) -> str:
+    return "".join((text or "").split()).casefold()
+
+
+def _own_words(branch: dict, group_words: list[str]) -> list[str]:
+    """ส่วนของชื่อ/คำเรียกที่เหลือเมื่อตัดคำร่วมของกลุ่มออก เช่น "เมกา บางนา" → "เมกา" ใช้ฟังคำตอบรอบถามย้ำ"""
+    words = []
+    for name in (branch["name"], *branch["aliases"]):
+        rest = _compact(name)
+        for shared in group_words:
+            rest = rest.replace(_compact(shared), "")
+        if len(rest) >= 2:
+            words.append(rest)
+    return words
+
+
+def _pick_from_choices(heard_text: str, choices: list[str], by_id: dict[str, dict], groups: list[dict]) -> str:
+    """คำตอบรอบถามย้ำ: เลือกได้เฉพาะสาขาที่เสนอ — พูดส่วนที่ต่าง ("เมกา"/"เซ็นทรัล") ได้แม้สั้นเกินเทียบเสียง"""
+    shared = [w for g in groups if set(choices) & set(g["branches"]) for w in g["words"]]
+    text = _compact(heard_text)
+    hit = [bid for bid in choices if any(w in text for w in _own_words(by_id[bid], shared))]
+    if len(hit) == 1:
+        return hit[0]
+    heard = _heard(heard_text)
+    if not any(heard):
+        return ""
+    scores = sorted(((_score(heard, by_id[bid]), bid) for bid in choices), reverse=True)
+    top, top_id = scores[0]
+    second = scores[1][0] if len(scores) > 1 else 0.0
+    return top_id if top >= MIN_ALTERNATIVE and top - second >= MIN_MARGIN else ""
+
+
+FUZZY_MIN_SKELETON = 4  # โครงพยัญชนะสั้นกว่านี้ เทียบความใกล้เคียงไม่ได้ ("บัตร KPN" เคยถูกจับเป็นสาขา AIA) จับได้เมื่อชื่อปรากฏตรงๆ เท่านั้น
+EMBEDDED_MIN_SKELETON = 4  # คำเรียกที่โครงพยัญชนะสั้นกว่านี้ (เช่น "เอชคิว") ซ้อนอยู่ในประโยคยาวที่ถอดเพี้ยนง่าย นับเมื่อพูดคำนั้นคำเดียวเท่านั้น
+
+
+def _longest_contained(heard: tuple[str, str], branches: list[dict], min_embedded: int = 0) -> list[str]:
+    """สาขาที่ชื่อ/คำเรียกปรากฏในประโยคเป๊ะ เลือกที่ชื่อยาวสุด ("ไอคอนสยาม" ชนะ "สยาม") — เสมอกันคืนทุกสาขาที่เสมอ"""
+    best, ids = 0, []
+    for branch in branches:
+        length = max(
+            (len(skeleton(n)) for n in (branch["name"], *branch["aliases"])
+             if _contains(heard, n) and (len(skeleton(n)) >= min_embedded or heard[0] == skeleton(n))),
+            default=0,
+        )
+        if length > best:
+            best, ids = length, [branch["id"]]
+        elif length and length == best:
+            ids.append(branch["id"])
+    return ids
+
+
+LITERAL_MIN_CHARS = 3  # ชื่อเรียกสั้นกว่านี้ (ตัวอักษร) ปนอยู่ในคำอื่นง่ายเกินไป ไม่ใช้เทียบตรงๆ
+
+
+def _literal_names(heard_text: str, branches: list[dict], extra: dict[str, list[str]] | None = None) -> list[str]:
+    """สาขาที่ชื่อหรือคำเรียกปรากฏเป๊ะในประโยค (ตัดช่องว่าง) เลือกชื่อที่ยาวสุด เสมอกันคืนทุกสาขาที่เสมอ
+    extra = คำเรียกเพิ่มเฉพาะสายเข้า (id สาขา -> คำ)"""
+    text = "".join((heard_text or "").split()).casefold()
+    best, ids = 0, []
+    for branch in branches:
+        names = (branch["name"], *branch["aliases"], *(extra or {}).get(branch["id"], ()))
+        length = max(
+            (len(w) for w in ("".join(str(n).split()).casefold() for n in names)
+             if len(w) >= LITERAL_MIN_CHARS and w in text),
+            default=0,
+        )
+        if length > best:
+            best, ids = length, [branch["id"]]
+        elif length and length == best:
+            ids.append(branch["id"])
+    return ids
+
+
+def pick_any_branch(
+    heard_text: str,
+    branches: list[dict],
+    groups: list[dict],
+    strict: bool = False,
+    choices: tuple[str, ...] | list[str] = (),
+    extra_aliases: dict[str, list[str]] | None = None,
+) -> tuple[str, list[str]]:
+    """จับสาขาจากคำที่ได้ยินโดยไม่มีคำตอบตั้งต้น (ต่างจาก pick_branch ที่ต้องมีคำตอบของ AI) — คืน (สาขา, สาขาที่ต้องถามย้ำ)
+    ไม่แน่ใจคืน ("", []) ให้ขั้นเดิมถามซ้ำ · strict = ประโยคที่ไม่ได้ตอบคำถามสาขาตรงๆ (เช่น บอกของที่หาย) รับเฉพาะชื่อที่อยู่ในประโยคเป๊ะ
+    หรือคะแนนถึง CERTAIN กันคำอย่าง "บัตร" ถูกนับเป็นสาขา · ชื่อสั้นที่ใช้ร่วมกันหลายสาขา (กลุ่ม ambiguous) คืนตัวเลือกให้ถามย้ำ"""
+    by_id = {b["id"]: b for b in branches}
+    choices = [c for c in choices if c in by_id]
+    if choices:
+        picked = _pick_from_choices(heard_text, choices, by_id, groups)
+        if picked:
+            return picked, []
+    # ชื่อเรียกสั้นๆ ("ไอคอน") โครงพยัญชนะสั้นกว่าที่เทียบเสียงได้ จึงดูจากตัวอักษรที่ปรากฏในประโยคก่อน
+    literal = _literal_names(heard_text, branches, extra_aliases)
+    heard = _heard(heard_text)
+    if not any(heard) and not literal:
+        return "", []
+    scores = sorted(((_score(heard, b), b["id"]) for b in branches), reverse=True)
+    (top, top_id), (second, second_id) = scores[0], scores[1]
+    short_guess = False
+    contained = literal or _longest_contained(heard, branches, EMBEDDED_MIN_SKELETON)
+    if len(contained) == 1:
+        candidate = contained[0]
+    elif len(contained) > 1:
+        return "", contained[:MAX_ALTERNATIVES]
+    elif top >= CERTAIN and top > second:
+        candidate = top_id
+    elif not strict and top >= MIN_SCORE and top - second >= MIN_MARGIN:
+        candidate = top_id
+        short_guess = len(heard[0]) < FUZZY_MIN_SKELETON
+    else:
+        return "", []
+    shared = ambiguous_alternatives(heard_text, candidate, groups, by_id)
+    if shared:
+        return "", [candidate, *shared][:MAX_ALTERNATIVES + 1]
+    if short_guess:
+        return "", []
+    return candidate, []
+
+
 def pick_branch(heard_text: str, llm_answer: str, branches: list[dict]) -> str:
     """คืนสาขาที่ควรใช้: คำตอบของ AI (llm_answer) ยกเว้นเมื่อคำที่ลูกค้าพูดจริง (heard_text) ใกล้สาขาอื่นชัดเจนกว่ามาก"""
     heard = _heard(heard_text)
